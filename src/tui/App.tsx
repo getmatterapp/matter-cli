@@ -30,7 +30,7 @@ function App() {
   const renderer = useRenderer();
   const { width, height } = useTerminalDimensions();
   const config = loadConfig();
-  const api = useMemo(() => new MatterAPI(config.access_token!), [config.access_token]);
+  const api = useMemo(() => new MatterAPI(config.access_token!, undefined, { onRateLimitRetry: () => {} }), [config.access_token]);
 
   const [view, setView] = useState<View>({ name: "palette" });
   const [history, setHistory] = useState<View[]>([]);

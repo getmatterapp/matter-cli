@@ -151,11 +151,40 @@ export class MatterAPIError extends Error {
   }
 }
 
+/** How many times a request is retried after a 429 before the error is returned. */
+const MAX_RATE_LIMIT_RETRIES = 3;
+/** A 429 asking for a longer wait than this is returned at once instead of retried. */
+const MAX_RATE_LIMIT_WAIT_SECONDS = 60;
+
+export interface MatterAPIOptions {
+  /** Called before waiting out a 429. Defaults to a notice on stderr. */
+  onRateLimitRetry?: (waitSeconds: number) => void;
+}
+
+function defaultRateLimitNotice(waitSeconds: number): void {
+  console.error(`Rate limited by the Matter API; retrying in ${waitSeconds}s...`);
+}
+
+/** Seconds to wait from a Retry-After header (seconds or an HTTP date), or null if absent or invalid. */
+function parseRetryAfter(header: string | null): number | null {
+  if (!header) return null;
+  const seconds = Number(header);
+  if (Number.isFinite(seconds)) return Math.max(0, Math.ceil(seconds));
+  const date = Date.parse(header);
+  if (!Number.isNaN(date)) return Math.max(0, Math.ceil((date - Date.now()) / 1000));
+  return null;
+}
+
 export class MatterAPI {
+  private onRateLimitRetry: (waitSeconds: number) => void;
+
   constructor(
     private token: string,
     private baseUrl: string = "https://api.getmatter.com/public/v1",
-  ) {}
+    options: MatterAPIOptions = {},
+  ) {
+    this.onRateLimitRetry = options.onRateLimitRetry ?? defaultRateLimitNotice;
+  }
 
   private async request<T>(
     method: string,
@@ -178,11 +207,22 @@ export class MatterAPI {
       "X-Matter-Client": `cli/${VERSION}`,
     };
 
-    const res = await fetch(url.toString(), {
-      method,
-      headers,
-      body: options?.body ? JSON.stringify(options.body) : undefined,
-    });
+    let res: Response;
+    for (let attempt = 0; ; attempt++) {
+      res = await fetch(url.toString(), {
+        method,
+        headers,
+        body: options?.body ? JSON.stringify(options.body) : undefined,
+      });
+
+      // Wait out rate limits the API asks us to, so scripted loops finish instead of failing
+      if (res.status !== 429 || attempt >= MAX_RATE_LIMIT_RETRIES) break;
+      const wait = parseRetryAfter(res.headers.get("Retry-After")) ?? 2 ** attempt;
+      if (wait > MAX_RATE_LIMIT_WAIT_SECONDS) break;
+      await res.body?.cancel();
+      this.onRateLimitRetry(wait);
+      await new Promise((resolve) => setTimeout(resolve, wait * 1000));
+    }
 
     if (!res.ok) {
       let code = "unknown_error";
